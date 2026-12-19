@@ -23,6 +23,7 @@ from yahei_replacer.routing import (
 
 
 def test_init_recipe_templates_parse_cleanly(tmp_path: Path) -> None:
+    expected_fallback = {"single": ["main"], "multi": ["cjk", "latin"]}
     for template in ("single", "multi"):
         text = render_init_recipe(template)
         recipe_path = tmp_path / f"{template}.toml"
@@ -30,6 +31,16 @@ def test_init_recipe_templates_parse_cleanly(tmp_path: Path) -> None:
         recipe = load_recipe(recipe_path)
         assert recipe.schema_version == 1
         assert recipe.layers
+        assert recipe.fallback == expected_fallback[template]
+
+
+def test_recipe_example_toml_parses_cleanly() -> None:
+    example_path = Path(__file__).resolve().parent.parent / "recipe.example.toml"
+    recipe = load_recipe(example_path)
+    assert recipe.schema_version == 1
+    assert recipe.fallback == ["cjk", "latin"]
+    assert len(recipe.layers) == 2
+    assert len(recipe.routing) == 4
 
 
 def test_recipe_relative_paths_resolve_against_recipe_dir(tmp_path: Path) -> None:

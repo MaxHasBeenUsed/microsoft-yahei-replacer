@@ -532,6 +532,7 @@ def render_init_recipe(template: str = "single") -> str:
     if template == "single":
         return """\
 schema_version = 1
+fallback = ["main"]
 
 [pipeline]
 upm = "auto"
@@ -558,12 +559,11 @@ file = "./fonts/MyFont-VF.ttf"
 # regular = "./fonts/MyFont-Regular.ttf"
 # bold = "./fonts/MyFont-Bold.ttf"
 # light = "./fonts/MyFont-Light.ttf"
-
-fallback = ["main"]
 """
     if template == "multi":
         return """\
 schema_version = 1
+fallback = ["cjk", "latin"]
 
 [pipeline]
 upm = "auto"
@@ -616,8 +616,6 @@ categories = ["cjk", "cjk_ext", "cjk_punct", "fullwidth", "kana", "hangul"]
 [[routing]]
 layer = "latin"
 ranges = ["U+2014", "U+2026"]
-
-fallback = ["cjk", "latin"]
 """
     raise RecipeValidationError(
         f"Unknown template {template!r}; expected 'single' or 'multi'."
