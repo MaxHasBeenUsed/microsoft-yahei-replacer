@@ -215,7 +215,10 @@ def _bundle_digest(files: list[dict[str, Any]]) -> str:
 
 
 def _detect_registry_drift(
-    state: dict[str, Any], platform: WindowsPlatform
+    state: dict[str, Any],
+    platform: WindowsPlatform,
+    *,
+    pending_reboot: bool = False,
 ) -> list[str]:
     drift: list[str] = []
     bundle_info = state.get("bundle") or {}
@@ -235,7 +238,17 @@ def _detect_registry_drift(
         if not (platform.fonts_dir / spec.custom_file).exists():
             drift.append(f"Missing custom font file {platform.fonts_dir / spec.custom_file}")
 
+    deferred_collisions: set[str] = set()
+    if pending_reboot:
+        deferred_collisions = {
+            str(r.get("original_name", "")).lower()
+            for r in (state.get("quarantine") or [])
+            if not r.get("restored") and r.get("delete_deferred_to_reboot")
+        }
+
     for item in _find_collision_copies(platform):
+        if item.name.lower() in deferred_collisions:
+            continue
         drift.append(f"Collision Copy present in Fonts directory: {item.name}")
 
     sys_link = platform.read_system_link()
@@ -364,24 +377,67 @@ def _execute_redirection(
 
     # 1. Quarantine Collision Copies.
     for col in collisions:
-        dst = quarantine_dir / col.name
-        if dst.exists():
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-            dst = quarantine_dir / f"{col.stem}_{stamp}{col.suffix}"
         digest = sha256_file(col)
-        shutil.move(str(col), str(dst))
+        dst = quarantine_dir / col.name
+        if dst.exists() and sha256_file(dst).lower() == digest.lower():
+            pass  # Reuse identical quarantined copy from prior interrupted run.
+        else:
+            if dst.exists():
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                candidate = quarantine_dir / f"{col.stem}_{stamp}{col.suffix}"
+                counter = 1
+                while candidate.exists():
+                    candidate = quarantine_dir / f"{col.stem}_{stamp}_{counter}{col.suffix}"
+                    counter += 1
+                dst = candidate
+            shutil.copy2(col, dst)
+
         referenced = col.name.lower() in baseline_values_lower
-        quarantine_records.append(
-            {
-                "original_name": col.name,
-                "quarantined_name": dst.name,
-                "sha256": digest,
-                "referenced_by_baseline": referenced,
-                "restored": False,
-                "quarantined_utc": datetime.now(timezone.utc).isoformat(),
-            }
+        now_utc = datetime.now(timezone.utc).isoformat()
+        try:
+            col.unlink()
+            delete_deferred = False
+            executed.append(f"Quarantined {col.name} -> {dst.name} (baseline_ref={referenced})")
+        except OSError as exc:
+            if platform.schedule_delete_on_reboot(col):
+                delete_deferred = True
+                executed.append(
+                    f"Quarantined {col.name} -> {dst.name} (baseline_ref={referenced}; "
+                    "locked in use, scheduled removal on reboot)"
+                )
+            else:
+                delete_deferred = False
+                warnings.append(
+                    f"Copied {col.name} to quarantine ({dst.name}), but could not delete "
+                    f"or schedule reboot removal of {col}: {exc}"
+                )
+
+        existing_rec = next(
+            (
+                rec
+                for rec in quarantine_records
+                if not rec.get("restored")
+                and str(rec.get("original_name", "")).lower() == col.name.lower()
+                and str(rec.get("sha256", "")).lower() == digest.lower()
+            ),
+            None,
         )
-        executed.append(f"Quarantined {col.name} -> {dst.name} (baseline_ref={referenced})")
+        if existing_rec is not None:
+            existing_rec["quarantined_name"] = dst.name
+            existing_rec["delete_deferred_to_reboot"] = delete_deferred
+            existing_rec["quarantined_utc"] = now_utc
+        else:
+            quarantine_records.append(
+                {
+                    "original_name": col.name,
+                    "quarantined_name": dst.name,
+                    "sha256": digest,
+                    "referenced_by_baseline": referenced,
+                    "restored": False,
+                    "delete_deferred_to_reboot": delete_deferred,
+                    "quarantined_utc": now_utc,
+                }
+            )
 
     # 2. Persist bundle (on apply) and copy side-by-side custom TTCs.
     if not is_reapply:
@@ -395,8 +451,25 @@ def _execute_redirection(
     for entry in files_meta:
         src = (persisted_bundle_dir if not is_reapply else bundle_dir) / entry["filename"]
         dst = platform.fonts_dir / entry["custom_filename"]
-        shutil.copy2(src, dst)
-        executed.append(f"Copied {entry['filename']} -> {dst}")
+        if dst.exists() and sha256_file(dst).lower() == str(entry["sha256"]).lower():
+            executed.append(f"Verified existing {dst} (unchanged)")
+            continue
+        try:
+            shutil.copy2(src, dst)
+            executed.append(f"Copied {entry['filename']} -> {dst}")
+        except OSError as exc:
+            pending_dst = dst.with_name(f"{dst.name}.pending")
+            shutil.copy2(src, pending_dst)
+            if platform.schedule_replace_on_reboot(pending_dst, dst):
+                executed.append(
+                    f"Staged {entry['filename']} -> {pending_dst.name} "
+                    f"(locked {dst.name} scheduled for replacement on reboot)"
+                )
+            else:
+                pending_dst.unlink(missing_ok=True)
+                raise YaheiReplacerError(
+                    f"Could not write {dst} or schedule replacement on reboot: {exc}"
+                ) from exc
 
     # 3. Redirect HKLM\...\Fonts.
     for reg_name, custom_val in target_hklm_updates.items():
@@ -642,7 +715,12 @@ def _emergency_reset_registry(
             cf.unlink()
             executed.append(f"Deleted {cf}")
         except OSError as exc:
-            warnings.append(f"Could not delete {cf} (likely locked until reboot): {exc}")
+            if platform.schedule_delete_on_reboot(cf):
+                executed.append(f"Scheduled locked custom font for removal on reboot: {cf}")
+            else:
+                warnings.append(f"Could not delete {cf} (likely locked until reboot): {exc}")
+    for spec in WEIGHT_SPECS.values():
+        (platform.fonts_dir / f"{spec.custom_file}.pending").unlink(missing_ok=True)
 
     executed.extend(platform.clear_font_caches())
 
@@ -811,9 +889,17 @@ def restore_deployment(
         for rec in q_to_restore:
             src = quarantine_dir / str(rec["quarantined_name"])
             dst = platform.fonts_dir / str(rec["original_name"])
-            shutil.copy2(src, dst)
+            if dst.exists() and sha256_file(dst).lower() == str(rec["sha256"]).lower():
+                if rec.get("delete_deferred_to_reboot"):
+                    warnings.append(
+                        f"{dst} already matches baseline copy, but had a pending reboot delete queued; "
+                        "verify after reboot."
+                    )
+                executed.append(f"Verified existing baseline {dst} (unchanged)")
+            else:
+                shutil.copy2(src, dst)
+                executed.append(f"Restored {src.name} -> {dst}")
             rec["restored"] = True
-            executed.append(f"Restored {src.name} -> {dst}")
 
         for key_name, target_val in hklm_restore.items():
             if target_val is None:
@@ -832,9 +918,14 @@ def restore_deployment(
                 cf.unlink()
                 executed.append(f"Deleted {cf}")
             except OSError as exc:
-                warnings.append(
-                    f"Could not delete {cf} (likely locked until reboot): {exc}"
-                )
+                if platform.schedule_delete_on_reboot(cf):
+                    executed.append(f"Scheduled locked custom font for removal on reboot: {cf}")
+                else:
+                    warnings.append(
+                        f"Could not delete {cf} (likely locked until reboot): {exc}"
+                    )
+        for spec in WEIGHT_SPECS.values():
+            (platform.fonts_dir / f"{spec.custom_file}.pending").unlink(missing_ok=True)
 
         executed.extend(platform.clear_font_caches())
 
@@ -917,7 +1008,7 @@ def get_status(state_dir: Path, platform: WindowsPlatform) -> StatusReport:
     drift_count = 0
 
     if effective in (LIFECYCLE_ACTIVE, LIFECYCLE_PENDING_REBOOT_APPLY):
-        drift = _detect_registry_drift(state, platform)
+        drift = _detect_registry_drift(state, platform, pending_reboot=pending)
         drift_count = len(drift)
         warnings.extend(drift)
 
@@ -996,7 +1087,7 @@ def run_doctor(state_dir: Path, platform: WindowsPlatform) -> DoctorReport:
 
     # 4. Active drift check.
     if state is not None and effective in (LIFECYCLE_ACTIVE, LIFECYCLE_PENDING_REBOOT_APPLY):
-        drift = _detect_registry_drift(state, platform)
+        drift = _detect_registry_drift(state, platform, pending_reboot=pending)
         checks["drift"] = drift
         warnings.extend(drift)
     else:

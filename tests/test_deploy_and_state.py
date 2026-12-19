@@ -203,3 +203,169 @@ def test_doctor_reports_hkcu_shadowing_and_unprivileged_fontcache(
     assert report.exit_code == EXIT_WARN_OR_DRIFT
     assert report.checks["font_cache"]["cache_dir"]["admin_required"] is True
     assert any("HKCU shadowing" in w for w in report.warnings)
+
+
+def _open_read_only_deny_write(path: Path):
+    """Hold a Windows handle with FILE_SHARE_READ only so writes/overwrites fail with WinError 32."""
+    from contextlib import contextmanager
+    import ctypes
+    from ctypes import wintypes
+
+    @contextmanager
+    def _ctx():
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        GENERIC_READ = 0x80000000
+        FILE_SHARE_READ = 0x00000001
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+        handle = kernel32.CreateFileW(
+            str(path),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+
+    return _ctx()
+
+
+def test_apply_quarantines_locked_collision_copy_via_reboot_delete(
+    tmp_path: Path, fake_platform: FakeWindowsPlatform
+) -> None:
+    bundle = _make_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    col = fake_platform.fonts_dir / "msyh_0.ttc"
+    build_synthetic_ttc(col)
+    from yahei_replacer.state import sha256_file
+
+    orig_sha = sha256_file(col)
+
+    with col.open("rb"):
+        res = apply_bundle(bundle, state_dir, fake_platform)
+
+    assert res.lifecycle == LIFECYCLE_PENDING_REBOOT_APPLY
+    q_dst = state_dir / "quarantine" / "msyh_0.ttc"
+    assert q_dst.exists()
+    assert sha256_file(q_dst) == orig_sha
+    assert col in fake_platform.scheduled_deletes
+    assert (
+        fake_platform.hklm_fonts["微软雅黑 & Microsoft Yahei UI (TrueType)"]
+        == "msyh_custom.ttc"
+    )
+    assert (
+        fake_platform.system_link["Segoe UI Variable Display Semil"]
+        == ["msyhl_custom.ttc,Microsoft YaHei UI Light"]
+    )
+    state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    assert len(state["quarantine"]) == 1
+    assert state["quarantine"][0]["delete_deferred_to_reboot"] is True
+
+    # Pending reboot ignores deferred collision copy from drift count.
+    st_pending = get_status(state_dir, fake_platform)
+    assert st_pending.drift_count == 0
+
+    # After reboot, surviving collision copy IS reported as drift.
+    fake_platform.boot_id = "200002"
+    st_after_failed_delete = get_status(state_dir, fake_platform)
+    assert st_after_failed_delete.drift_count == 1
+
+    # Once smss.exe removes it on reboot, status is clean active.
+    col.unlink()
+    st_active = get_status(state_dir, fake_platform)
+    assert st_active.lifecycle == LIFECYCLE_ACTIVE
+    assert st_active.drift_count == 0
+    assert st_active.exit_code == EXIT_OK
+
+
+def test_apply_reuses_existing_identical_quarantine_and_skips_unchanged_locked_custom(
+    tmp_path: Path, fake_platform: FakeWindowsPlatform
+) -> None:
+    import shutil
+
+    bundle = _make_bundle(tmp_path)
+    state_dir = tmp_path / "state"
+    col = fake_platform.fonts_dir / "msyh_0.ttc"
+    build_synthetic_ttc(col)
+    quarantine_dir = state_dir / "quarantine"
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(col, quarantine_dir / "msyh_0.ttc")
+
+    with col.open("rb"):
+        apply_bundle(bundle, state_dir, fake_platform)
+
+    assert sorted(p.name for p in quarantine_dir.iterdir()) == ["msyh_0.ttc"]
+
+    # Lock msyh_custom.ttc deny-write, simulate reboot + HKLM drift, re-apply must succeed.
+    custom_dst = fake_platform.fonts_dir / "msyh_custom.ttc"
+    fake_platform.boot_id = "200002"
+    fake_platform.hklm_fonts["Microsoft YaHei & Microsoft YaHei UI (TrueType)"] = "msyh.ttc"
+    col.unlink()
+
+    with _open_read_only_deny_write(custom_dst):
+        re_res = reapply_deployment(state_dir, fake_platform)
+
+    assert re_res.lifecycle == LIFECYCLE_PENDING_REBOOT_APPLY
+    assert (
+        fake_platform.hklm_fonts["Microsoft YaHei & Microsoft YaHei UI (TrueType)"]
+        == "msyh_custom.ttc"
+    )
+    assert fake_platform.scheduled_replaces == []
+
+
+def test_apply_stages_locked_custom_replacement_and_restore_schedules_delete(
+    tmp_path: Path, fake_platform: FakeWindowsPlatform
+) -> None:
+    bundle_a = _make_bundle(tmp_path / "a")
+    ttf_b = build_synthetic_ttf(
+        tmp_path / "b" / "source.ttf", upm=2048, ymax=1500
+    )
+    recipe_b = BuildRecipe(layers=[LayerConfig(id="main", file=ttf_b)], fallback=["main"])
+    bundle_b = tmp_path / "b" / "bundle"
+    build_bundle(recipe_b, out_dir=bundle_b)
+
+    state_dir = tmp_path / "state"
+    apply_bundle(bundle_a, state_dir, fake_platform)
+    fake_platform.boot_id = "200002"
+
+    custom_dst = fake_platform.fonts_dir / "msyh_custom.ttc"
+    pending_dst = fake_platform.fonts_dir / "msyh_custom.ttc.pending"
+
+    with _open_read_only_deny_write(custom_dst):
+        res_b = apply_bundle(bundle_b, state_dir, fake_platform)
+
+    assert res_b.lifecycle == LIFECYCLE_PENDING_REBOOT_APPLY
+    assert pending_dst.exists()
+    assert (pending_dst, custom_dst) in fake_platform.scheduled_replaces
+
+    # Simulate reboot replacement then lock custom font during restore.
+    pending_dst.replace(custom_dst)
+    fake_platform.boot_id = "300003"
+    fake_platform.scheduled_deletes.clear()
+
+    with custom_dst.open("rb"):
+        rest_res = restore_deployment(state_dir, fake_platform)
+
+    assert rest_res.lifecycle == LIFECYCLE_PENDING_REBOOT_RESTORE
+    assert custom_dst in fake_platform.scheduled_deletes
+    assert custom_dst.exists()

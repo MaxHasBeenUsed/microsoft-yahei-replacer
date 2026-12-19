@@ -49,6 +49,8 @@ class WindowsPlatform(Protocol):
     def get_font_cache_service_status(self) -> str: ...
     def list_font_cache_dir(self) -> tuple[list[str] | None, bool]: ...
     def clear_font_caches(self) -> list[str]: ...
+    def schedule_delete_on_reboot(self, path: Path) -> bool: ...
+    def schedule_replace_on_reboot(self, src: Path, dst: Path) -> bool: ...
     def probe_dwrite_gdi(self) -> dict[str, Any]: ...
 
 
@@ -83,6 +85,9 @@ _SERVICE_CONTROL_STOP = 0x00000001
 _HWND_BROADCAST = 0xFFFF
 _WM_FONTCHANGE = 0x001D
 _SMTO_ABORTIFHUNG = 0x0002
+
+_MOVEFILE_REPLACE_EXISTING = 0x00000001
+_MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004
 
 
 # --- DirectWrite COM helpers (ctypes vtable dispatch) ---
@@ -745,6 +750,38 @@ class LiveWindowsPlatform:
         )
         actions.append("Broadcast WM_FONTCHANGE")
         return actions
+
+    def schedule_delete_on_reboot(self, path: Path) -> bool:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.MoveFileExW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+        ]
+        kernel32.MoveFileExW.restype = wintypes.BOOL
+        return bool(
+            kernel32.MoveFileExW(
+                os.path.abspath(str(path)),
+                None,
+                _MOVEFILE_DELAY_UNTIL_REBOOT,
+            )
+        )
+
+    def schedule_replace_on_reboot(self, src: Path, dst: Path) -> bool:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.MoveFileExW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+        ]
+        kernel32.MoveFileExW.restype = wintypes.BOOL
+        return bool(
+            kernel32.MoveFileExW(
+                os.path.abspath(str(src)),
+                os.path.abspath(str(dst)),
+                _MOVEFILE_DELAY_UNTIL_REBOOT | _MOVEFILE_REPLACE_EXISTING,
+            )
+        )
 
     def probe_dwrite_gdi(self) -> dict[str, Any]:
         return {

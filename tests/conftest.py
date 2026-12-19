@@ -281,6 +281,9 @@ class FakeWindowsPlatform:
         }
         self.hardlink_map: dict[str, list[str]] = {}
         self.cache_cleared_count = 0
+        self.scheduled_deletes: list[Path] = []
+        self.scheduled_replaces: list[tuple[Path, Path]] = []
+        self.allow_schedule_reboot: bool = True
 
     def is_admin(self) -> bool:
         return self.admin
@@ -340,6 +343,18 @@ class FakeWindowsPlatform:
     def clear_font_caches(self) -> list[str]:
         self.cache_cleared_count += 1
         return ["Cleared fake font caches", "Broadcast WM_FONTCHANGE"]
+
+    def schedule_delete_on_reboot(self, path: Path) -> bool:
+        if not self.allow_schedule_reboot:
+            return False
+        self.scheduled_deletes.append(path)
+        return True
+
+    def schedule_replace_on_reboot(self, src: Path, dst: Path) -> bool:
+        if not self.allow_schedule_reboot:
+            return False
+        self.scheduled_replaces.append((src, dst))
+        return True
 
     def probe_dwrite_gdi(self) -> dict[str, Any]:
         return {"dwrite": {"families": {}}, "gdi_head_revisions": []}
