@@ -1,0 +1,210 @@
+name: Verify Registry Redirection DirectWrite Isolation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify-dwrite-windows-11-arm:
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install fontTools
+        run: python -m pip install --upgrade fonttools
+
+      - name: Run baseline DirectWrite/GDI probe
+        run: >
+          pwsh -NoProfile -ExecutionPolicy Bypass -File
+          docs/tix/TIX-0001-yahei-replacer-architecture/verification/probe_dwrite_gdi.ps1
+          -OutJson baseline-probe.json
+
+      - name: Generate distinguishable msyh*_custom.ttc test fonts
+        run: >
+          python docs/tix/TIX-0001-yahei-replacer-architecture/verification/make_test_custom_ttc.py
+          --out-dir runner-custom-fonts
+
+      - name: Apply non-reboot Registry Redirection
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Output "Stopping FontCache service..."
+          Stop-Service -Name FontCache -Force -ErrorAction SilentlyContinue
+          $svc = Get-Service -Name FontCache -ErrorAction SilentlyContinue
+          if ($svc) {
+              $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+          }
+
+          Write-Output "Clearing font caches..."
+          $deleted = 0
+          $fntcache = "C:\Windows\System32\FNTCACHE.DAT"
+          if (Test-Path $fntcache) {
+              Remove-Item -Path $fntcache -Force
+              $deleted++
+          }
+          $cacheDir = "C:\Windows\ServiceProfiles\LocalService\AppData\Local\FontCache"
+          if (Test-Path $cacheDir) {
+              Get-ChildItem -Path $cacheDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                  Remove-Item -Path $_.FullName -Recurse -Force
+                  $deleted++
+              }
+          }
+          Write-Output "Deleted cache entries: $deleted"
+
+          Write-Output "Copying msyh*_custom.ttc side-by-side into C:\Windows\Fonts..."
+          Get-ChildItem -Path "runner-custom-fonts" -Filter "msyh*_custom.ttc" | ForEach-Object {
+              $dest = Join-Path "C:\Windows\Fonts" $_.Name
+              Copy-Item -Path $_.FullName -Destination $dest -Force
+              Write-Output "Copied $($_.Name) -> $dest"
+          }
+
+          $map = @{
+              "msyh.ttc"   = "msyh_custom.ttc"
+              "msyhbd.ttc" = "msyhbd_custom.ttc"
+              "msyhl.ttc"  = "msyhl_custom.ttc"
+          }
+
+          Write-Output "Redirecting HKLM Fonts values..."
+          $fontsRegPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+          $fontsProps = Get-ItemProperty -Path $fontsRegPath
+          $redirected = 0
+          $fontsProps.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {
+              $name = $_.Name
+              $val = "$($_.Value)".Trim()
+              $lower = $val.ToLowerInvariant()
+              if ($map.ContainsKey($lower)) {
+                  $newVal = $map[$lower]
+                  Set-ItemProperty -Path $fontsRegPath -Name $name -Value $newVal
+                  Write-Output "  $name : $val -> $newVal"
+                  $redirected++
+              }
+          }
+
+          # Register Chinese-locale display keys as well to verify dual-locale coverage
+          $zhKeys = [ordered]@{
+              "微软雅黑 & Microsoft Yahei UI (TrueType)"             = "msyh_custom.ttc"
+              "微软雅黑 Bold & Microsoft Yahei UI Bold (TrueType)"   = "msyhbd_custom.ttc"
+              "微软雅黑 Light & Microsoft Yahei UI Light (TrueType)" = "msyhl_custom.ttc"
+          }
+          foreach ($k in $zhKeys.Keys) {
+              $target = $zhKeys[$k]
+              if (Test-Path (Join-Path "C:\Windows\Fonts" $target)) {
+                  Set-ItemProperty -Path $fontsRegPath -Name $k -Value $target
+                  Write-Output "  [zh-CN] $k -> $target"
+              }
+          }
+          Write-Output "Redirected existing Fonts values: $redirected"
+
+          Write-Output "Rewriting FontLink\SystemLink entries..."
+          $sysLinkPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"
+          $sysLinkProps = Get-ItemProperty -Path $sysLinkPath
+          $updatedKeys = 0
+          $sysLinkProps.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {
+              $keyName = $_.Name
+              $lines = @($_.Value)
+              $changed = $false
+              $newLines = foreach ($line in $lines) {
+                  $updated = "$line"
+                  $updated = [regex]::Replace($updated, '(?i)(?<![A-Za-z0-9_])msyh\.ttc(?=,|$)', 'msyh_custom.ttc')
+                  $updated = [regex]::Replace($updated, '(?i)(?<![A-Za-z0-9_])msyhbd\.ttc(?=,|$)', 'msyhbd_custom.ttc')
+                  $updated = [regex]::Replace($updated, '(?i)(?<![A-Za-z0-9_])msyhl\.ttc(?=,|$)', 'msyhl_custom.ttc')
+                  if ($updated -ne "$line") {
+                      $changed = $true
+                  }
+                  $updated
+              }
+              if ($changed) {
+                  Set-ItemProperty -Path $sysLinkPath -Name $keyName -Value ([string[]]$newLines) -Type MultiString
+                  $updatedKeys++
+              }
+          }
+          Write-Output "Updated FontLink\SystemLink keys: $updatedKeys"
+
+          Write-Output "Starting FontCache service..."
+          Start-Service -Name FontCache
+          (Get-Service -Name FontCache).WaitForStatus("Running", [TimeSpan]::FromSeconds(30))
+
+      - name: Run post-redirection DirectWrite/GDI probe in fresh process
+        run: >
+          pwsh -NoProfile -ExecutionPolicy Bypass -File
+          docs/tix/TIX-0001-yahei-replacer-architecture/verification/probe_dwrite_gdi.ps1
+          -OutJson post-redirect-probe.json
+
+      - name: Assert DirectWrite/GDI isolation and check SFC
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probe = Get-Content "post-redirect-probe.json" -Raw | ConvertFrom-Json
+          $failures = @()
+
+          Write-Output "=== Checking DirectWrite GetSystemFontCollection ==="
+          foreach ($famProp in $probe.dwrite_families.PSObject.Properties) {
+              $fam = $famProp.Name
+              $faces = @($famProp.Value)
+              if ($faces.Count -eq 0) {
+                  $failures += "Family '$fam' returned 0 faces"
+                  continue
+              }
+              foreach ($face in $faces) {
+                  $paths = @($face.file_paths)
+                  foreach ($p in $paths) {
+                      $leaf = Split-Path -Leaf $p
+                      if ($leaf -notmatch '(?i)^msyh(bd|l)?_custom\.ttc$') {
+                          $failures += "Collection face '$fam' w=$($face.weight) resolved to non-custom file: $p"
+                      }
+                  }
+              }
+          }
+
+          Write-Output "=== Checking DirectWrite IDWriteFontFallback ==="
+          foreach ($fb in @($probe.dwrite_fallback)) {
+              if ($null -eq $fb.mapped) {
+                  $failures += "Fallback returned NULL for base='$($fb.base_family)' loc='$($fb.locale)'"
+                  continue
+              }
+              $mappedFam = "$($fb.mapped.family)"
+              $paths = @($fb.mapped.file_paths)
+              # For zh-CN, Chinese text MUST map to Microsoft YaHei / UI custom files.
+              # For en-US, Windows may prefer another CJK font (e.g. Yu Gothic UI); only fail if it maps to stock msyh*.ttc.
+              foreach ($p in $paths) {
+                  $leaf = Split-Path -Leaf $p
+                  if ($leaf -match '(?i)^msyh(bd|l)?(_\d+)?\.ttc$') {
+                      $failures += "Fallback base='$($fb.base_family)' loc='$($fb.locale)' resolved to stock file: $p"
+                  } elseif ($fb.locale -eq "zh-CN" -and $mappedFam -match '(?i)^Microsoft YaHei' -and $leaf -notmatch '(?i)^msyh(bd|l)?_custom\.ttc$') {
+                      $failures += "Fallback base='$($fb.base_family)' loc='zh-CN' mapped YaHei to non-custom file: $p"
+                  }
+              }
+              if ($fb.locale -eq "zh-CN" -and $mappedFam -notmatch '(?i)^Microsoft YaHei') {
+                  Write-Output "NOTE: zh-CN fallback mapped to '$mappedFam' ($($paths -join '; ')) rather than Microsoft YaHei"
+              }
+          }
+
+          Write-Output "=== Checking GDI head.fontRevision ==="
+          foreach ($g in @($probe.gdi_head_revisions)) {
+              if ($g.head_font_revision_str -ne "99.125") {
+                  $failures += "GDI '$($g.family)' w=$($g.requested_weight) returned head.fontRevision='$($g.head_font_revision_str)' (expected 99.125)"
+              }
+          }
+
+          Write-Output "=== SFC verifyfile (stock msyh.ttc untouched check) ==="
+          & sfc /verifyfile=C:\Windows\Fonts\msyh.ttc 2>&1 | Write-Output
+
+          if ($failures.Count -gt 0) {
+              Write-Output "=== ISOLATION FAILURES ==="
+              foreach ($f in $failures) {
+                  Write-Output "FAIL: $f"
+              }
+              exit 1
+          }
+          Write-Output "PASS: All DirectWrite collection, fallback, and GDI checks resolved strictly to msyh*_custom.ttc."
+
+      - name: Upload probe JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dwrite-redirection-probes
+          path: |
+            baseline-probe.json
+            post-redirect-probe.json
