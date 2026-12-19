@@ -127,6 +127,41 @@ jobs:
           Start-Service -Name FontCache
           (Get-Service -Name FontCache).WaitForStatus("Running", [TimeSpan]::FromSeconds(30))
 
+          Write-Output "Refreshing live GDI session font table (no reboot on CI runner)..."
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class GdiFontRefresh {
+              [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern bool RemoveFontResourceW(string lpFileName);
+
+              [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern int AddFontResourceW(string lpFileName);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern IntPtr SendMessageTimeoutW(
+                  IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam,
+                  uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+          }
+          '@ -Language CSharp
+
+          foreach ($stock in @("msyh.ttc", "msyhbd.ttc", "msyhl.ttc")) {
+              $stockPath = Join-Path "C:\Windows\Fonts" $stock
+              $removed = [GdiFontRefresh]::RemoveFontResourceW($stockPath)
+              Write-Output "  RemoveFontResourceW('$stockPath') => $removed (err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+          }
+          foreach ($custom in @("msyh_custom.ttc", "msyhbd_custom.ttc", "msyhl_custom.ttc")) {
+              $customPath = Join-Path "C:\Windows\Fonts" $custom
+              if (Test-Path $customPath) {
+                  $added = [GdiFontRefresh]::AddFontResourceW($customPath)
+                  Write-Output "  AddFontResourceW('$customPath') => $added (err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+              }
+          }
+          [UIntPtr]$msgResult = [UIntPtr]::Zero
+          $sent = [GdiFontRefresh]::SendMessageTimeoutW([IntPtr]0xFFFF, 0x001D, [UIntPtr]::Zero, [IntPtr]::Zero, 0x0002, 5000, [ref]$msgResult)
+          Write-Output "  SendMessageTimeoutW(WM_FONTCHANGE) => $sent"
+
       - name: Run post-redirection DirectWrite/GDI probe in fresh process
         run: >
           pwsh -NoProfile -ExecutionPolicy Bypass -File
