@@ -1,4 +1,4 @@
-"""CLI entrypoint (`yahei-replacer` / `myhr`) using stdlib argparse."""
+"""CLI entrypoint (`yahei-replacer`) using stdlib argparse."""
 
 from __future__ import annotations
 
