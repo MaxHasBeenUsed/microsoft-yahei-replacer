@@ -40,9 +40,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Non-destructive Windows 11 Microsoft YaHei / Microsoft YaHei UI replacer.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--lang",
+        choices=("en", "zh"),
+        default=None,
+        help="Pre-select interactive language ('en' or 'zh').",
+    )
     _add_state_dir_arg(parser)
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     # 1. build (unprivileged)
     p_build = sub.add_parser(
@@ -167,6 +173,11 @@ def _print_deploy_result(result) -> None:
 def _dispatch(args: argparse.Namespace, platform: WindowsPlatform) -> int:
     state_dir = _resolve_state_dir(args)
     cmd = args.command
+
+    if cmd is None:
+        from yahei_replacer.interactive import run_interactive
+
+        return run_interactive(state_dir, platform, initial_lang=args.lang)
 
     if cmd == "build":
         from yahei_replacer.errors import RecipeValidationError
