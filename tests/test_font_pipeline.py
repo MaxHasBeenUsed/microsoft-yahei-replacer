@@ -16,7 +16,12 @@ from tests.conftest import (
 )
 from yahei_replacer.constants import OS2_CP936_BIT, OS2_FS_SELECTION_USE_TYPO_METRICS
 from yahei_replacer.errors import HardBlockError, SoftBlockError
-from yahei_replacer.font_pipeline import build_bundle, inspect_font, is_clean_stock_yahei
+from yahei_replacer.font_pipeline import (
+    build_bundle,
+    inspect_font,
+    is_clean_stock_yahei,
+    pack_prebuilt_ttc_bundle,
+)
 from yahei_replacer.recipe import (
     BackfillConfig,
     BuildRecipe,
@@ -245,3 +250,71 @@ def test_backfill_auto_refuses_mutated_stock(tmp_path: Path, fake_platform) -> N
             )
     finally:
         fp.WINDOWS_FONTS_DIR = orig
+
+
+def test_pack_prebuilt_ttc_bundle_valid_and_check(tmp_path: Path) -> None:
+    src_dir = tmp_path / "prebuilt"
+    for fname in ("msyh.ttc", "msyhbd.ttc", "msyhl.ttc"):
+        build_synthetic_ttc(src_dir / fname, upm=1000)
+
+    check_res = pack_prebuilt_ttc_bundle(src_dir, check_only=True)
+    assert check_res.check_only is True
+    assert check_res.included_weights == ["regular", "bold", "light"]
+
+    out_dir = tmp_path / "bundle"
+    res = pack_prebuilt_ttc_bundle(src_dir, out_dir=out_dir)
+    assert res.included_weights == ["regular", "bold", "light"]
+    manifest = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+    assert manifest["recipe_summary"]["source_mode"] == "prebuilt_ttc_dir"
+    assert len(manifest["files"]) == 3
+    for fname in ("msyh.ttc", "msyhbd.ttc", "msyhl.ttc"):
+        assert (out_dir / fname).read_bytes() == (src_dir / fname).read_bytes()
+
+
+def test_pack_prebuilt_ttc_bundle_validation_and_warnings(tmp_path: Path) -> None:
+    # Missing weights hard-blocks unless allow_partial_weights=True
+    partial_dir = tmp_path / "partial"
+    build_synthetic_ttc(partial_dir / "msyh.ttc", upm=1000)
+    with pytest.raises(HardBlockError, match="Missing weights"):
+        pack_prebuilt_ttc_bundle(partial_dir, check_only=True)
+    res_partial = pack_prebuilt_ttc_bundle(
+        partial_dir, check_only=True, allow_partial_weights=True
+    )
+    assert res_partial.included_weights == ["regular"]
+
+    # Reversed face order warns (does not block)
+    rev_dir = tmp_path / "reversed"
+    build_synthetic_ttc(
+        rev_dir / "msyh.ttc",
+        upm=1000,
+        fam0="Microsoft YaHei UI",
+        fam1="Microsoft YaHei",
+    )
+    res_rev = pack_prebuilt_ttc_bundle(
+        rev_dir, check_only=True, allow_partial_weights=True
+    )
+    assert any("face order differs" in w for w in res_rev.warnings)
+
+    # Single TTF (not 2-face TTC) hard-blocks
+    not_ttc_dir = tmp_path / "not_ttc"
+    build_synthetic_ttf(not_ttc_dir / "msyh.ttc", family="Microsoft YaHei")
+    with pytest.raises(HardBlockError, match="2-face TrueType Collection"):
+        pack_prebuilt_ttc_bundle(
+            not_ttc_dir, check_only=True, allow_partial_weights=True
+        )
+
+    # Zero CJK soft-blocks unless force=True
+    latin_dir = tmp_path / "latin"
+    build_synthetic_ttc(
+        latin_dir / "msyh.ttc",
+        upm=1000,
+        codepoints=list(range(0x0020, 0x007F)),
+    )
+    with pytest.raises(SoftBlockError):
+        pack_prebuilt_ttc_bundle(
+            latin_dir, check_only=True, allow_partial_weights=True
+        )
+    res_forced = pack_prebuilt_ttc_bundle(
+        latin_dir, check_only=True, allow_partial_weights=True, force=True
+    )
+    assert any("[--force]" in w for w in res_forced.warnings)

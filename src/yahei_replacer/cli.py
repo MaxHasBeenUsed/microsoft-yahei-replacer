@@ -47,10 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. build (unprivileged)
     p_build = sub.add_parser(
         "build",
-        help="Compile a Build Recipe or font shortcut flags into a standalone Font Bundle.",
+        help="Compile a Build Recipe, font shortcut flags, or pre-built TTC folder into a Font Bundle.",
     )
     p_build.add_argument("recipe", nargs="?", type=Path, help="Path to TOML Build Recipe.")
     p_build.add_argument("-o", "--out", type=Path, default=None, help="Output Font Bundle directory.")
+    p_build.add_argument(
+        "--ttc-dir",
+        type=Path,
+        default=None,
+        help="Package a folder containing ready-made msyh.ttc / msyhbd.ttc / msyhl.ttc files.",
+    )
     p_build.add_argument("--font", type=Path, default=None, help="Shortcut: single static or variable font file.")
     p_build.add_argument("--regular", type=Path, default=None, help="Shortcut: Regular weight font file.")
     p_build.add_argument("--bold", type=Path, default=None, help="Shortcut: Bold weight font file.")
@@ -163,7 +169,8 @@ def _dispatch(args: argparse.Namespace, platform: WindowsPlatform) -> int:
     cmd = args.command
 
     if cmd == "build":
-        from yahei_replacer.font_pipeline import build_bundle
+        from yahei_replacer.errors import RecipeValidationError
+        from yahei_replacer.font_pipeline import build_bundle, pack_prebuilt_ttc_bundle
         from yahei_replacer.recipe import (
             apply_cli_overrides,
             load_recipe,
@@ -177,36 +184,52 @@ def _dispatch(args: argparse.Namespace, platform: WindowsPlatform) -> int:
                 file=sys.stderr,
             )
 
-        if args.recipe is not None:
-            recipe = load_recipe(args.recipe)
+        if args.ttc_dir is not None:
+            if any(
+                x is not None
+                for x in (args.recipe, args.font, args.regular, args.bold, args.light)
+            ):
+                raise RecipeValidationError(
+                    "Do not combine --ttc-dir with a recipe file, --font, or --regular/--bold/--light."
+                )
+            result = pack_prebuilt_ttc_bundle(
+                args.ttc_dir,
+                out_dir=args.out,
+                allow_partial_weights=args.allow_partial_weights,
+                check_only=args.check,
+                force=args.force,
+            )
         else:
-            recipe = recipe_from_cli_shortcuts(
-                font=args.font,
-                regular=args.regular,
-                bold=args.bold,
-                light=args.light,
-                face=args.face,
+            if args.recipe is not None:
+                recipe = load_recipe(args.recipe)
+            else:
+                recipe = recipe_from_cli_shortcuts(
+                    font=args.font,
+                    regular=args.regular,
+                    bold=args.bold,
+                    light=args.light,
+                    face=args.face,
+                )
+
+            recipe = apply_cli_overrides(
+                recipe,
+                allow_partial_weights=args.allow_partial_weights,
+                upm=args.upm,
+                hinting=args.hinting,
+                ttfautohint_path=args.ttfautohint_path,
+                clipping_guard=args.clipping_guard,
+                backfill=True if args.backfill else None,
+                backfill_source=args.backfill_source,
             )
 
-        recipe = apply_cli_overrides(
-            recipe,
-            allow_partial_weights=args.allow_partial_weights,
-            upm=args.upm,
-            hinting=args.hinting,
-            ttfautohint_path=args.ttfautohint_path,
-            clipping_guard=args.clipping_guard,
-            backfill=True if args.backfill else None,
-            backfill_source=args.backfill_source,
-        )
-
-        result = build_bundle(
-            recipe,
-            out_dir=args.out,
-            check_only=args.check,
-            force=args.force,
-            state_dir=state_dir,
-            platform=platform,
-        )
+            result = build_bundle(
+                recipe,
+                out_dir=args.out,
+                check_only=args.check,
+                force=args.force,
+                state_dir=state_dir,
+                platform=platform,
+            )
         mode_lbl = "CHECK" if result.check_only else "BUILT"
         print(f"[{mode_lbl}] weights={', '.join(result.included_weights)}")
         for w_name, rep in result.weights.items():

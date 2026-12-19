@@ -1222,3 +1222,196 @@ def build_bundle(
         warnings=global_warnings,
         bundle_manifest=manifest,
     )
+
+
+def pack_prebuilt_ttc_bundle(
+    ttc_dir: Path,
+    out_dir: Path | None = None,
+    *,
+    allow_partial_weights: bool = False,
+    check_only: bool = False,
+    force: bool = False,
+) -> BuildResult:
+    """Validate and package a folder of ready-made msyh*.ttc files into a Font Bundle."""
+    if not check_only and out_dir is None:
+        raise HardBlockError("Output directory is required unless --check is specified.")
+
+    resolved_dir = ttc_dir.resolve()
+    if not resolved_dir.is_dir():
+        raise HardBlockError(f"Pre-built TTC directory not found: {resolved_dir}")
+
+    found_weights: list[tuple[str, WeightSpec, Path]] = []
+    missing_weights: list[str] = []
+    for weight in WEIGHT_ORDER:
+        spec = WEIGHT_SPECS[weight]
+        candidate = resolved_dir / spec.stock_file
+        if candidate.is_file():
+            found_weights.append((weight, spec, candidate))
+        else:
+            missing_weights.append(weight)
+
+    if not found_weights:
+        raise HardBlockError(
+            f"No msyh.ttc, msyhbd.ttc, or msyhl.ttc files found in {resolved_dir}."
+        )
+    if missing_weights and not allow_partial_weights:
+        raise HardBlockError(
+            f"Missing weights in {resolved_dir}: {', '.join(missing_weights)}. "
+            "Provide all 3 files (msyh.ttc, msyhbd.ttc, msyhl.ttc) or pass --allow-partial-weights."
+        )
+
+    if not check_only and out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    global_warnings: list[str] = []
+    weight_reports: dict[str, WeightBuildReport] = {}
+    bundle_files: list[dict[str, Any]] = []
+    included_weights: list[str] = []
+
+    for weight, spec, src_path in found_weights:
+        info = inspect_font(src_path)
+        w_warnings: list[str] = []
+
+        if not info["is_collection"] or info["face_count"] != 2:
+            raise HardBlockError(
+                f"{src_path.name}: expected a 2-face TrueType Collection (.ttc), "
+                f"got {info['face_count']} face(s)."
+            )
+
+        f0, f1 = info["faces"][0], info["faces"][1]
+        for face in (f0, f1):
+            if face["outline_format"] != "glyf":
+                raise HardBlockError(
+                    f"{src_path.name} face[{face['index']}]: expected 'glyf' outlines, "
+                    f"got {face['outline_format']!r}."
+                )
+            if face["has_var_axes"]:
+                raise HardBlockError(
+                    f"{src_path.name} face[{face['index']}]: variable font axes are not "
+                    "allowed inside a pre-built TTC bundle."
+                )
+            if face["num_glyphs"] > MAX_TTF_GLYPHS:
+                raise HardBlockError(
+                    f"{src_path.name} face[{face['index']}]: glyph count "
+                    f"{face['num_glyphs']} exceeds TrueType limit {MAX_TTF_GLYPHS}."
+                )
+
+        fam0_l = f0["family"].lower()
+        fam1_l = f1["family"].lower()
+        if "microsoft yahei" not in fam0_l and "microsoft yahei" not in fam1_l:
+            raise HardBlockError(
+                f"{src_path.name}: neither face is named 'Microsoft YaHei' "
+                f"(got {f0['family']!r} and {f1['family']!r})."
+            )
+        if "ui" in fam0_l or "microsoft yahei ui" not in fam1_l:
+            w_warnings.append(
+                f"{src_path.name}: face order differs from stock "
+                f"(face[0]={f0['family']!r}, face[1]={f1['family']!r}; "
+                "stock order is 0=Microsoft YaHei, 1=Microsoft YaHei UI)."
+            )
+
+        for face in (f0, f1):
+            os2 = face["os2"]
+            if os2 is not None:
+                if os2["use_typo_metrics"]:
+                    w_warnings.append(
+                        f"{src_path.name} face[{face['index']}]: USE_TYPO_METRICS is set "
+                        "(stock YaHei leaves it 0)."
+                    )
+                if not os2["cp936"]:
+                    w_warnings.append(
+                        f"{src_path.name} face[{face['index']}]: OS/2 CP936 bit 18 is unset."
+                    )
+            if not face["has_gsub_vert"]:
+                w_warnings.append(
+                    f"{src_path.name} face[{face['index']}]: missing GSUB 'vert' feature."
+                )
+
+        cov = f0["coverage"]
+        soft_issues: list[str] = []
+        if cov["cjk_unified"] == 0:
+            soft_issues.append(
+                f"{src_path.name}: zero CJK Unified Ideographs (U+4E00-U+9FFF) present."
+            )
+        if cov["printable_ascii"] < 95:
+            soft_issues.append(
+                f"{src_path.name}: missing {95 - cov['printable_ascii']} printable ASCII codepoint(s)."
+            )
+        if soft_issues:
+            if not force:
+                raise SoftBlockError(
+                    "Soft-block validation failed (use --force to override): "
+                    + " ".join(soft_issues)
+                )
+            w_warnings.extend(f"[--force] {msg}" for msg in soft_issues)
+
+        if not check_only and out_dir is not None:
+            dst_path = out_dir / spec.stock_file
+            shutil.copy2(src_path, dst_path)
+            bundle_files.append(
+                {
+                    "weight": weight,
+                    "filename": spec.stock_file,
+                    "custom_filename": spec.custom_file,
+                    "size_bytes": dst_path.stat().st_size,
+                    "sha256": _sha256_file(dst_path),
+                    "glyph_count": f0["num_glyphs"],
+                    "upm": f0["units_per_em"],
+                }
+            )
+
+        included_weights.append(weight)
+        os2_0 = f0["os2"] or {}
+        os2_1 = f1["os2"] or {}
+        weight_reports[weight] = WeightBuildReport(
+            weight=weight,
+            filename=spec.stock_file,
+            custom_filename=spec.custom_file,
+            upm=f0["units_per_em"],
+            glyph_count=f0["num_glyphs"],
+            mapped_codepoints=cov["total"],
+            hinting_retained=bool(f0["has_hinting"]),
+            routing_stats={"prebuilt": cov["total"]},
+            metrics_yahei={
+                "us_win_ascent": int(os2_0.get("us_win_ascent", 0)),
+                "us_win_descent": int(os2_0.get("us_win_descent", 0)),
+            },
+            metrics_yahei_ui={
+                "us_win_ascent": int(os2_1.get("us_win_ascent", 0)),
+                "us_win_descent": int(os2_1.get("us_win_descent", 0)),
+            },
+            warnings=w_warnings,
+        )
+        global_warnings.extend(w_warnings)
+
+    manifest: dict[str, Any] | None = None
+    if not check_only and out_dir is not None:
+        manifest = {
+            "schema_version": BUNDLE_SCHEMA_VERSION,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "included_weights": included_weights,
+            "files": bundle_files,
+            "recipe_summary": {
+                "source_mode": "prebuilt_ttc_dir",
+                "ttc_dir": str(resolved_dir),
+            },
+            "warnings": global_warnings,
+        }
+        import json
+
+        tmp_manifest = out_dir / "bundle.json.tmp"
+        target_manifest = out_dir / "bundle.json"
+        with tmp_manifest.open("w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_manifest, target_manifest)
+
+    return BuildResult(
+        check_only=check_only,
+        out_dir=out_dir,
+        included_weights=included_weights,
+        weights=weight_reports,
+        warnings=global_warnings,
+        bundle_manifest=manifest,
+    )
