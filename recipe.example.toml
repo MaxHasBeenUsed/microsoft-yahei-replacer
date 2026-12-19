@@ -1,0 +1,82 @@
+# yahei-replacer 构建配方模板（列出全部可用配置块）
+# 相对路径统一按本文件所在目录解析。
+# `fallback` 必须位于文件顶部（所有 [...] / [[...]] 表头之前）。
+
+schema_version = 1
+fallback = ["cjk", "latin"] # 找不到字形时按顺序回退
+
+# 可选：按字重覆盖回退顺序
+# [fallback_by_weight]
+# bold = ["cjk", "latin"]
+
+[pipeline]
+upm = "auto"                  # "auto" 或整数（16..16384，如 2048）
+allow_partial_weights = false # true 允许只提供部分字重
+hinting = "none"              # "none" 或 "ttfautohint"
+# ttfautohint_path = "C:/tools/ttfautohint.exe"
+
+[metrics]
+clipping_guard = "warn"       # "warn"（仅告警）或 "expand-to-fit"（自动扩展）
+
+# 可选：手动覆盖 Microsoft YaHei / Microsoft YaHei UI 垂直度量
+# [metrics.yahei]
+# ascent = 2167
+# descent = -536
+# line_gap = 0
+#
+# [metrics.yahei_ui]
+# ascent = 2080
+# descent = -521
+# line_gap = 0
+
+[backfill]
+enabled = false               # true 时用干净原版微软雅黑补齐缺字
+source = "auto"               # "auto" 或干净原版 .ttc 所在目录
+
+# 源字体图层 1：单文件 / 可变字体写法
+[[layers]]
+id = "latin"
+file = "./fonts/Inter-VF.ttf"
+scale = 1.0                   # 缩放系数（必须 > 0）
+baseline_y = 0                # 基线垂直偏移（整数）
+# face = 0                    # 多面 TTC/OTC 必选子字体索引
+# wght = { regular = 400, bold = 700, light = 300 } # 或单个数字覆盖可变字重
+
+# 源字体图层 2：分字重静态文件写法
+# 注意：scale / baseline_y / face / wght 必须写在 [layers.weights] 之前
+[[layers]]
+id = "cjk"
+scale = 1.0
+baseline_y = 0
+[layers.weights]
+regular = "./fonts/CJK-Regular.otf"
+bold = "./fonts/CJK-Bold.otf"
+light = "./fonts/CJK-Light.otf"
+
+# 可选：单独指定 Microsoft YaHei UI 使用的字体面
+# [layers.ui_weights]
+# regular = "./fonts/CJK-UI-Regular.otf"
+# bold = "./fonts/CJK-UI-Bold.otf"
+# light = "./fonts/CJK-UI-Light.otf"
+
+# 路由规则（优先级：ranges > categories/scripts > fallback > backfill；同级后者覆盖前者）
+# 内置 categories（12 类）：
+#   ascii, latin, cjk, cjk_ext, cjk_punct, fullwidth,
+#   kana, hangul, symbols, box_drawing, emoji, private_use
+
+[[routing]]
+layer = "latin"
+categories = ["ascii", "latin"]
+# weight = "regular"          # 可选：限定仅对 regular / bold / light 生效
+
+[[routing]]
+layer = "cjk"
+categories = ["cjk", "cjk_ext", "cjk_punct", "fullwidth", "kana", "hangul"]
+
+[[routing]]
+layer = "latin"
+scripts = ["Greek", "Cyrillic"] # 可选：按 Unicode 脚本名或 4 字母代码（如 Grek / Cyrl）
+
+[[routing]]
+layer = "latin"
+ranges = ["U+2014", "U+2026"] # 支持单码位或区间（如 "U+4E00-U+9FFF"）
